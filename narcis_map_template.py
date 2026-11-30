@@ -2,7 +2,7 @@
 """
 NarcIS predloga karte (Print Layout).
 
-Ustvari QGIS Print Layout (A4 ležeče) z NarcIS logotipom, karto, legendo,
+Ustvari QGIS Print Layout (A4 ležeče ali pokončno) z NarcIS logotipom, karto, legendo,
 merilom, puščico za sever in samodejno izpolnjenim seznamom virov
 (»Skrbnik sloja« iz kataloga QNarcIS).
 
@@ -29,8 +29,11 @@ from qgis.core import (
     QgsLayoutItemLegend,
     QgsLayoutItemPicture,
     QgsLayoutItemScaleBar,
+    QgsLegendRenderer,
+    QgsLegendStyle,
     QgsLayoutPoint,
     QgsLayoutSize,
+    QgsScaleBarSettings,
     QgsSymbolLayerUtils,
     QgsTextFormat,
     QgsMessageLog,
@@ -51,7 +54,10 @@ MARGIN = 8.0
 HEADER_H = 16.0
 FOOTER_H = 16.0
 GAP = 4.0
-LEGEND_W = 55.0      # stalna širina stolpca z legendo
+LEGEND_W = 62.0      # stalna širina stolpca z legendo
+PORTRAIT_LEGEND_H = 52.0
+LEGEND_SYMBOL_INDENT = 3.0
+NORTH_SIZE = 10.0
 
 
 def _text_format(size, bold=False, color=None):
@@ -119,13 +125,48 @@ def format_sources_text(sources, tr=_identity):
     return text
 
 
-def map_frame_size(extent_w, extent_h, content_w, content_h):
+def map_frame_size(extent_w, extent_h, max_map_w, max_map_h):
     """Okvir v razpoložljivem prostoru (mm), brez spremembe razmerja izseka."""
-    max_map_w = content_w - GAP - LEGEND_W
     if extent_w > 0 and extent_h > 0:
-        factor = min(max_map_w / extent_w, content_h / extent_h)
+        factor = min(max_map_w / extent_w, max_map_h / extent_h)
         return extent_w * factor, extent_h * factor
-    return max_map_w, content_h
+    return max_map_w, max_map_h
+
+
+def _configure_legend(legend, layers, styles, portrait):
+    legend.setAutoUpdateModel(False)
+    if portrait:
+        legend.setColumnCount(3)
+        legend.setSplitLayer(True)
+
+    style_enum = QgsLegendStyle.Style
+    for component, size in ((style_enum.Subgroup, 10), (style_enum.SymbolLabel, 8)):
+        style = legend.style(component)
+        if hasattr(style, 'textFormat'):
+            text = style.textFormat()
+            text.setSize(size)
+            style.setTextFormat(text)
+        else:  # QGIS 3.28 uporablja QFont.
+            font = style.font()
+            font.setPointSize(size)
+            style.setFont(font)
+        if component == style_enum.Subgroup:
+            style.setIndent(LEGEND_SYMBOL_INDENT)
+        legend.setStyle(component, style)
+
+    model = legend.model()
+    model.setLayerStyleOverrides(styles)
+    root = model.rootGroup()
+    root.removeAllChildren()
+    for index, layer in enumerate(layers):
+        node = root.addLayer(layer)
+        if len(model.layerLegendNodes(node)) > 1:
+            # QGIS zamika vsebino skupin v legendi. Naslov sloja uporabimo
+            # kot naslov lokalne skupine, da so zamaknjene le njegove kategorije.
+            group = root.insertGroup(index, layer.name())
+            QgsLegendRenderer.setNodeLegendStyle(group, style_enum.Subgroup)
+            QgsLegendRenderer.setNodeLegendStyle(group.addLayer(layer), style_enum.Hidden)
+            root.removeChildNode(node)
 
 
 DEFAULT_LOGO_ASPECT = 259.0 / 100.0  # NarcIS-logo-RB-cropped.png
@@ -145,7 +186,8 @@ def _logo_aspect(logo_path, default=DEFAULT_LOGO_ASPECT):
 
 
 def create_narcis_layout(iface, plugin_dir, layers, sources, tr=_identity,
-                         logo_path=None, footer_text=None, map_settings=None):
+                         logo_path=None, footer_text=None, map_settings=None, *,
+                         portrait=False, legend_layers=None):
     """
     layers:       seznam slojev zaslona (v vrstnem redu izrisa)
     sources:      glej format_sources_text
@@ -153,6 +195,8 @@ def create_narcis_layout(iface, plugin_dir, layers, sources, tr=_identity,
     logo_path:    pot ali https URL logotipa (profil); None = NarcIS logotip
     footer_text:  besedilo noge (profil); None = privzeto QNarcIS besedilo
     map_settings: posnetek nastavitev zaslona; None = trenutne nastavitve
+    portrait:     pokončni A4 namesto privzetega ležečega
+    legend_layers: sloji za legendo; None = vsi sloji karte
     Vrne ustvarjen QgsPrintLayout in ga odpre v Layout Designerju.
     """
     settings = (QgsMapSettings(map_settings) if map_settings is not None
@@ -173,18 +217,25 @@ def create_narcis_layout(iface, plugin_dir, layers, sources, tr=_identity,
     manager = project.layoutManager()
 
     layout = QgsPrintLayout(project)
-    layout.initializeDefaults()  # ena stran A4 ležeče
+    layout.initializeDefaults()
+    page_w, page_h = (PAGE_H, PAGE_W) if portrait else (PAGE_W, PAGE_H)
+    layout.pageCollection().page(0).setPageSize(QgsLayoutSize(page_w, page_h))
     layout.setName(_unique_layout_name(manager, tr(LAYOUT_BASE_NAME)))
 
     # --- okvir ohrani razmerje zaslona; legenda ima svoj prostor tudi pri
     #     zelo širokem in nizkem izseku ---
     content_top = MARGIN + HEADER_H
-    content_h = PAGE_H - content_top - FOOTER_H - MARGIN
-    content_w = PAGE_W - 2 * MARGIN
-    map_w, map_h = map_frame_size(extent.width(), extent.height(), content_w, content_h)
-    column_h = max(map_h, content_h * 0.6)
-    legend_x = MARGIN + map_w + GAP
-    legend_w = LEGEND_W
+    content_h = page_h - content_top - FOOTER_H - MARGIN
+    content_w = page_w - 2 * MARGIN
+    max_map_w = content_w if portrait else content_w - GAP - LEGEND_W
+    max_map_h = content_h - GAP - PORTRAIT_LEGEND_H if portrait else content_h
+    map_w, map_h = map_frame_size(extent.width(), extent.height(), max_map_w, max_map_h)
+    if portrait:
+        legend_x, legend_y, legend_w = MARGIN, content_top + map_h + GAP, content_w
+        footer_top = content_top + content_h + 2
+    else:
+        legend_x, legend_y, legend_w = MARGIN + map_w + GAP, content_top, LEGEND_W
+        footer_top = content_top + max(map_h, content_h * 0.6) + 2
 
     # --- glava: naslov + logotip ---
     default_logo = os.path.join(plugin_dir, 'icons', 'NarcIS-logo-RB-cropped.png')
@@ -199,7 +250,7 @@ def create_narcis_layout(iface, plugin_dir, layers, sources, tr=_identity,
     logo.setId('narcis_logo')
     logo.setPicturePath(logo_path)
     layout.addLayoutItem(logo)
-    logo.attemptMove(QgsLayoutPoint(PAGE_W - MARGIN - logo_w, MARGIN))
+    logo.attemptMove(QgsLayoutPoint(page_w - MARGIN - logo_w, MARGIN))
     logo.attemptResize(QgsLayoutSize(logo_w, logo_h))
 
     # --- karta ---
@@ -230,18 +281,28 @@ def create_narcis_layout(iface, plugin_dir, layers, sources, tr=_identity,
     legend.setId('narcis_legenda')
     legend.setTitle(tr('Legenda'))
     legend.setLinkedMap(map_item)
-    legend.setAutoUpdateModel(False)
-    root = legend.model().rootGroup()
-    root.removeAllChildren()
-    for layer in layers:
-        root.addLayer(layer)
+    _configure_legend(legend, layers if legend_layers is None else legend_layers, styles, portrait)
     layout.addLayoutItem(legend)
-    legend.attemptMove(QgsLayoutPoint(legend_x, content_top))
+    legend.attemptMove(QgsLayoutPoint(legend_x, legend_y))
     legend.setResizeToContents(False)
-    legend.attemptResize(QgsLayoutSize(legend_w, column_h - 28))
+    legend.attemptResize(QgsLayoutSize(legend_w, footer_top - legend_y - 2))
     legend.updateLegend()
 
-    # --- puščica za sever (spodaj desno v stolpcu legende) ---
+    # --- merilo in puščica za sever (pod karto) ---
+    scalebar = QgsLayoutItemScaleBar(layout)
+    scalebar.setId('narcis_merilo')
+    scalebar.setStyle('Single Box')
+    scalebar.setLinkedMap(map_item)
+    scalebar.applyDefaultSize()
+    fit_width = getattr(QgsScaleBarSettings, 'SegmentSizeFitWidth', None)
+    if fit_width is None:
+        fit_width = QgsScaleBarSettings.SegmentSizeMode.FitWidth
+    scalebar.setMinimumBarWidth(35)
+    scalebar.setMaximumBarWidth(48)
+    scalebar.setSegmentSizeMode(fit_width)
+    layout.addLayoutItem(scalebar)
+    scalebar.attemptMove(QgsLayoutPoint(MARGIN, footer_top))
+
     north = QgsLayoutItemPicture(layout)
     north.setId('narcis_sever')
     try:
@@ -253,29 +314,24 @@ def create_narcis_layout(iface, plugin_dir, layers, sources, tr=_identity,
                                  "QNarcIS", _QGIS_INFO)
     north.setLinkedMap(map_item)
     layout.addLayoutItem(north)
-    north.attemptMove(QgsLayoutPoint(legend_x, content_top + column_h - 24))
-    north.attemptResize(QgsLayoutSize(14, 24))
-
-    # --- merilo (pod karto) ---
-    scalebar = QgsLayoutItemScaleBar(layout)
-    scalebar.setId('narcis_merilo')
-    scalebar.setStyle('Single Box')
-    scalebar.setLinkedMap(map_item)
-    scalebar.applyDefaultSize()
-    layout.addLayoutItem(scalebar)
-    footer_top = content_top + column_h + 2
-    scalebar.attemptMove(QgsLayoutPoint(MARGIN, footer_top))
+    north.attemptMove(QgsLayoutPoint(scalebar.sceneBoundingRect().right() + GAP, footer_top))
+    north.attemptResize(QgsLayoutSize(NORTH_SIZE, NORTH_SIZE))
 
     # --- noga: viri + opomba ---
-    footer_x = MARGIN + 75
+    footer_x = max(MARGIN + 75, north.sceneBoundingRect().right() + GAP)
     _add_label(layout, 'narcis_viri', format_sources_text(sources, tr),
-               footer_x, footer_top, PAGE_W - MARGIN - footer_x, FOOTER_H - 7, 7)
+               footer_x, footer_top, page_w - MARGIN - footer_x, FOOTER_H - 7, 7)
 
     # [% %] se ovrednoti ob vsakem izrisu/izvozu
-    _add_label(layout, 'narcis_opomba',
-               (footer_text or tr("Karta izdelana z vtičnikom QNarcIS (https://narcis.gov.si)"))
-               + ", [% format_date(now(), 'dd.MM.yyyy') %]",
-               footer_x, footer_top + FOOTER_H - 5, PAGE_W - MARGIN - footer_x, 4, 7, color='#555555')
+    footer = _add_label(
+        layout, 'narcis_opomba',
+        (footer_text or tr("Karta izdelana z vtičnikom QNarcIS (https://narcis.gov.si)"))
+        + ", [% format_date(now(), 'dd.MM.yyyy') %]",
+        footer_x, footer_top + FOOTER_H - 5, page_w - MARGIN - footer_x, 4, 7, color='#555555')
+
+    for item in (footer, logo):
+        layout.moveItemToTop(item)
+        item.setLocked(True)
 
     manager.addLayout(layout)
     layout.refresh()

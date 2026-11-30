@@ -38,7 +38,9 @@ Ob menjavi profila se odjavite iz zaščitenih funkcij, ker poverilnice ene infr
 
 Če je indeks katalogov dosegljiv, se datoteka shrani kot trenutni katalog profila. Ko strežnik objavi novejši katalog, ga vtičnik prenese kot običajno. Če indeks ni dosegljiv, se katalog namesti takoj, ob prvem zagonu z dosegljivim strežnikom pa ga zamenja katalog s strežnika. Izvirna datoteka ostane nespremenjena.
 
-Datoteka, ki je bila ročno skopirana v mapo `_cached_qgz` vtičnika pod imenom `<koda>_<številka>.tar.xz` (npr. `MK_762.tar.xz`), še naprej deluje.
+Arhivi se shranjujejo v `qnarcis/_cached_qgz` znotraj aktivnega uporabniškega profila QGIS, zato ostanejo na voljo po nadgradnji vtičnika. Vsak uporabniški profil QGIS ima svoj predpomnilnik. V novo mapo lahko še vedno ročno kopirate arhiv pod imenom `<koda>_<številka>.tar.xz` (npr. `MK_762.tar.xz`).
+
+Če želite ohraniti arhive iz stare mape `python/plugins/qnarcis/_cached_qgz`, jih pred prvo nadgradnjo prekopirajte v `qnarcis/_cached_qgz` istega uporabniškega profila QGIS. Če je stara mapa ob zagonu še prisotna, vtičnik prekopira manjkajoče arhive. Svoj arhiv lahko po nadgradnji tudi znova izberete v Nastavitvah.
 
 ### Uvoz, izvoz in odstranitev
 
@@ -162,7 +164,9 @@ If the catalog link on the server does not work, you can load a catalog (`*.tar.
 
 If the catalog index is reachable, the file is stored as the profile's current catalog. When the server publishes a newer catalog, the plugin downloads it as usual. If the index is not reachable, the catalog is installed immediately and replaced by the server catalog at the first start when the server is reachable. The original file is left unchanged.
 
-A file copied manually into the plugin's `_cached_qgz` folder as `<code>_<number>.tar.xz` (for example `MK_762.tar.xz`) still works.
+Archives are stored in `qnarcis/_cached_qgz` inside the active QGIS user profile and survive plugin upgrades. Each QGIS user profile has its own cache. You can still copy an archive manually into the new folder as `<code>_<number>.tar.xz` (for example `MK_762.tar.xz`).
+
+To keep archives from the old `python/plugins/qnarcis/_cached_qgz` folder, copy them to `qnarcis/_cached_qgz` in the same QGIS user profile before the first upgrade. If the old folder is still present at startup, the plugin copies any missing archives. You can also select your archive again in Settings after upgrading.
 
 ### Import, export and remove
 

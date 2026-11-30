@@ -21,7 +21,7 @@
  *                                                                         *
  ***************************************************************************/
 """
-from qgis.PyQt.QtCore import QSettings, QTranslator, QCoreApplication, Qt, QSortFilterProxyModel, QAbstractTableModel, QUrl, QModelIndex, QEvent, QTimer, QItemSelectionModel
+from qgis.PyQt.QtCore import QFile, QSettings, QTranslator, QCoreApplication, Qt, QSortFilterProxyModel, QAbstractTableModel, QUrl, QModelIndex, QEvent, QTimer, QItemSelectionModel
 from qgis.PyQt.QtGui import QIcon, QStandardItemModel, QStandardItem, QDesktopServices, QColor, QFont, QPalette
 try:
     from qgis.PyQt.QtGui import QAction
@@ -47,6 +47,7 @@ import json
 import html
 import re
 import sys
+import tempfile
 import traceback
 
 _URL_RE = re.compile(r"""url=(["'])(.*?)\1""", re.IGNORECASE)
@@ -456,28 +457,58 @@ def _swap_catalog_items(staging_path, extract_path, backup_path):
     shutil.rmtree(backup_path, ignore_errors=True)
 
 
-def _catalog_cache_path(plugin_dir, cache_prefix, drzava, normalized_id, url):
+def _catalog_cache_dir():
+    return os.path.join(QgsApplication.qgisSettingsDirPath(), 'qnarcis', '_cached_qgz')
+
+
+def _copy_old_catalog_cache(plugin_dir):
+    """Prevzame stare arhive, če so ob zagonu še v namestitveni mapi."""
+    old_dir = os.path.join(plugin_dir, '_cached_qgz')
+    if not os.path.isdir(old_dir):
+        return
+
+    cache_dir = _catalog_cache_dir()
+    try:
+        with os.scandir(old_dir) as entries:
+            for entry in entries:
+                # Imena arhivov se končajo s številko kataloga ali zgoščeno vrednostjo URL-ja.
+                if not re.search(r'_(?:[0-9]+|[0-9a-f]{10})\.tar\.xz$', entry.name) or not entry.is_file():
+                    continue
+                target = os.path.join(cache_dir, entry.name)
+                if os.path.exists(target):
+                    continue
+                os.makedirs(cache_dir, exist_ok=True)
+                source = QFile(entry.path)
+                if not source.copy(target) and not os.path.exists(target):
+                    QgsMessageLog.logMessage(
+                        f"Could not copy cached catalog '{entry.path}': {source.errorString()}",
+                        "QNarcIS", _QGIS_WARNING)
+    except OSError as exc:
+        QgsMessageLog.logMessage(f"Could not copy old catalog cache: {exc}", "QNarcIS", _QGIS_WARNING)
+
+
+def _catalog_cache_path(cache_dir, cache_prefix, drzava, normalized_id, url):
     """
     Pot arhiva v _cached_qgz. Zgoščena vrednost URL-ja: po spremembi povezave
     (npr. lastno gostovanje) se ne uporabi star arhiv z enakim številčnim id.
     """
     import hashlib
     url_hash = hashlib.sha256(str(url).strip().encode('utf-8')).hexdigest()[:10]
-    return os.path.join(plugin_dir, '_cached_qgz',
+    return os.path.join(cache_dir,
                         cache_prefix + str(drzava) + '_' + normalized_id + '_' + url_hash + '.tar.xz')
 
 
-def _legacy_catalog_cache_path(plugin_dir, drzava, normalized_id):
+def _legacy_catalog_cache_path(cache_dir, drzava, normalized_id):
     """
     Ime arhiva iz izdaj pred profili (npr. _cached_qgz/MK_123.tar.xz). Nekateri
     uporabniki arhiv ročno skopirajo pod tem imenom, ko povezava v indeksu ne deluje.
     """
-    return os.path.join(plugin_dir, '_cached_qgz', str(drzava) + '_' + normalized_id + '.tar.xz')
+    return os.path.join(cache_dir, str(drzava) + '_' + normalized_id + '.tar.xz')
 
 
-def _cached_catalog_candidates(plugin_dir, cache_prefix, drzava, normalized_id, url):
-    return [_catalog_cache_path(plugin_dir, cache_prefix, drzava, normalized_id, url),
-            _legacy_catalog_cache_path(plugin_dir, drzava, normalized_id)]
+def _cached_catalog_candidates(cache_dir, cache_prefix, drzava, normalized_id, url):
+    return (_catalog_cache_path(cache_dir, cache_prefix, drzava, normalized_id, url),
+            _legacy_catalog_cache_path(cache_dir, drzava, normalized_id))
 
 
 def installQgz(id, url, plugin_dir, drzava, callback=None, sub_folder='', settings_prefix='q_narcis/', cache_prefix='',
@@ -490,6 +521,7 @@ def installQgz(id, url, plugin_dir, drzava, callback=None, sub_folder='', settin
                      predpomnilnika in prenosa. id je lahko None (indeks ni
                      dosegljiv) – takrat se qgz_version ne zapiše.
     """
+    downloaded_archive = None
     try:
         def _iter_safe_catalog_members(tar):
             for member in tar.getmembers():
@@ -557,31 +589,18 @@ def installQgz(id, url, plugin_dir, drzava, callback=None, sub_folder='', settin
                         shutil.copyfileobj(extracted_file, output_file)
 
         def _download_catalog_archive(download_url, destination_path):
-            tmp_path = destination_path + ".tmp"
-            if os.path.exists(tmp_path):
-                os.remove(tmp_path)
-
             try:
-                try:
-                    r = requests.get(download_url, allow_redirects=True, timeout=download_timeout)
-                except Exception as req_exc:
-                    raise CatalogInstallError(CATALOG_ERR_DOWNLOAD, f"({req_exc})") from req_exc
-                status_code = getattr(r, "status_code", None)
-                if status_code is not None and int(status_code) >= 400:
-                    raise CatalogInstallError(CATALOG_ERR_DOWNLOAD, f"(HTTP {status_code})")
-                if not getattr(r, "content", None):
-                    raise CatalogInstallError(CATALOG_ERR_DOWNLOAD, "(prazen odgovor)")
-                _check_catalog_payload(r.content)
-
-                with open(tmp_path, 'wb') as fileStream:
-                    fileStream.write(r.content)
-                os.replace(tmp_path, destination_path)
-            except Exception:
-                if os.path.exists(tmp_path):
-                    os.remove(tmp_path)
-                if os.path.exists(destination_path):
-                    os.remove(destination_path)
-                raise
+                r = requests.get(download_url, allow_redirects=True, timeout=download_timeout)
+            except Exception as req_exc:
+                raise CatalogInstallError(CATALOG_ERR_DOWNLOAD, f"({req_exc})") from req_exc
+            status_code = getattr(r, "status_code", None)
+            if status_code is not None and int(status_code) >= 400:
+                raise CatalogInstallError(CATALOG_ERR_DOWNLOAD, f"(HTTP {status_code})")
+            if not getattr(r, "content", None):
+                raise CatalogInstallError(CATALOG_ERR_DOWNLOAD, "(prazen odgovor)")
+            _check_catalog_payload(r.content)
+            with open(destination_path, 'wb') as archive_file:
+                archive_file.write(r.content)
 
         normalized_id = _normalize_qgz_version(id)
         if normalized_id is None and not (local_archive and id is None):
@@ -592,23 +611,7 @@ def installQgz(id, url, plugin_dir, drzava, callback=None, sub_folder='', settin
             if not os.path.exists(subFolderPath):
                 os.mkdir(subFolderPath)
 
-        cachedFolderPath = os.path.join(plugin_dir, '_cached_qgz')
-        if not os.path.exists(cachedFolderPath):
-            os.mkdir(cachedFolderPath)
-
-        cachedXzPath = (_catalog_cache_path(plugin_dir, cache_prefix, drzava, normalized_id, url)
-                        if normalized_id is not None else None)
-        # ločena začasna datoteka za predogled, da ne trči z namestitvijo aktivnega kataloga
-        downloadedXzPath = os.path.join(
-            cachedFolderPath, 'qnarcis' + (sub_folder or '') + '.tar.xz')
-
         import shutil
-        archive_path = None
-        downloaded_this_run = False
-
-        if os.path.exists(downloadedXzPath):
-            os.remove(downloadedXzPath)
-
         if local_archive:
             try:
                 _validate_catalog_archive(local_archive)
@@ -616,39 +619,30 @@ def installQgz(id, url, plugin_dir, drzava, callback=None, sub_folder='', settin
                 raise CatalogInstallError(CATALOG_ERR_LOCAL_FILE, f"({invalid_exc})") from invalid_exc
             archive_path = local_archive
 
-        for candidate in ([] if local_archive else
-                          _cached_catalog_candidates(plugin_dir, cache_prefix, drzava, normalized_id, url)):
-            if not os.path.exists(candidate):
-                continue
-            try:
-                _validate_catalog_archive(candidate)
-                archive_path = candidate
-                break
-            except Exception as cache_exc:
-                QgsMessageLog.logMessage(
-                    f"Cached catalog archive '{candidate}' invalid, ignoring: {cache_exc}",
-                    "QNarcIS",
-                    _QGIS_WARNING,
-                )
-                if candidate != cachedXzPath:
-                    continue  # ročno skopirane datoteke ne brišemo
+        else:
+            cache_dir = _catalog_cache_dir()
+            cached_archive, legacy_archive = _cached_catalog_candidates(
+                cache_dir, cache_prefix, drzava, normalized_id, url)
+            for archive_path in (cached_archive, legacy_archive):
                 try:
-                    os.remove(cachedXzPath)
-                except OSError as remove_exc:
+                    _validate_catalog_archive(archive_path)
+                    break
+                except FileNotFoundError:
+                    continue
+                except Exception as cache_exc:
                     QgsMessageLog.logMessage(
-                        f"Failed to remove invalid cached archive '{cachedXzPath}': {remove_exc}",
-                        "QNarcIS",
-                        _QGIS_WARNING,
-                    )
-
-        if archive_path is None:
-            _download_catalog_archive(url, downloadedXzPath)
-            downloaded_this_run = True
-            try:
-                _validate_catalog_archive(downloadedXzPath)
-            except Exception as invalid_exc:
-                raise CatalogInstallError(CATALOG_ERR_NOT_ARCHIVE, f"({invalid_exc})") from invalid_exc
-            archive_path = downloadedXzPath
+                        f"Cached catalog archive '{archive_path}' invalid, ignoring: {cache_exc}",
+                        "QNarcIS", _QGIS_WARNING)
+            else:
+                os.makedirs(cache_dir, exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=cache_dir, prefix='.catalog-', delete=False) as tmp:
+                    downloaded_archive = tmp.name
+                _download_catalog_archive(url, downloaded_archive)
+                try:
+                    _validate_catalog_archive(downloaded_archive)
+                except Exception as invalid_exc:
+                    raise CatalogInstallError(CATALOG_ERR_NOT_ARCHIVE, f"({invalid_exc})") from invalid_exc
+                archive_path = downloaded_archive
 
         if not archive_path or not os.path.exists(archive_path):
             return None
@@ -691,6 +685,10 @@ def installQgz(id, url, plugin_dir, drzava, callback=None, sub_folder='', settin
         finally:
             shutil.rmtree(staging_path, ignore_errors=True)
 
+        if downloaded_archive is not None:
+            os.replace(downloaded_archive, cached_archive)
+            downloaded_archive = None
+
         if extents and settings_prefix is not None:
             s = QSettings()
             for country_code, extent in extents.items():
@@ -702,22 +700,8 @@ def installQgz(id, url, plugin_dir, drzava, callback=None, sub_folder='', settin
                 s.remove(settings_prefix + 'qgz_version')
             else:
                 s.setValue(settings_prefix + 'qgz_version', normalized_id)
-        
-        if downloaded_this_run:
-            os.replace(downloadedXzPath, cachedXzPath)
 
     except Exception as exc:
-        try:
-            if 'downloadedXzPath' in locals():
-                for path in (downloadedXzPath, downloadedXzPath + ".tmp"):
-                    if os.path.exists(path):
-                        os.remove(path)
-        except Exception as cleanup_exc:
-            QgsMessageLog.logMessage(
-                f"Failed to clean up catalog download after installation error: {cleanup_exc}",
-                "QNarcIS",
-                _QGIS_WARNING,
-            )
         QgsMessageLog.logMessage(
             "installQgz failed: "
             f"id={id}, drzava={drzava}, sub_folder='{sub_folder}', "
@@ -731,6 +715,15 @@ def installQgz(id, url, plugin_dir, drzava, callback=None, sub_folder='', settin
             'callback': callback,
             'sub_folder': sub_folder,
         }
+    finally:
+        if downloaded_archive is not None:
+            try:
+                os.remove(downloaded_archive)
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup_exc:
+                QgsMessageLog.logMessage(
+                    f"Failed to clean up catalog download: {cleanup_exc}", "QNarcIS", _QGIS_WARNING)
 
     return {'id': normalized_id, 'callback': callback, 'sub_folder': sub_folder}
 
@@ -843,8 +836,8 @@ def _prepare_catalog_preview(index_url, catalog_code, plugin_dir, cache_prefix):
     status, normalized_id, url = _read_catalog_index(index_url, catalog_code, log)
     if status != 'ok':
         return {'status': status}
-    if not any(os.path.exists(path) for path in
-               _cached_catalog_candidates(plugin_dir, cache_prefix, catalog_code, normalized_id, url)):
+    candidates = _cached_catalog_candidates(_catalog_cache_dir(), cache_prefix, catalog_code, normalized_id, url)
+    if not any(os.path.exists(path) for path in candidates):
         log(f"checking {url}.")
         problem = _quick_check_catalog_url(url, CATALOG_PREVIEW_CHECK_TIMEOUT)
         if problem:
@@ -893,16 +886,18 @@ def prepareLocalCatalogPreview(archive_path, index_url, catalog_code, plugin_dir
         return {'status': 'error', 'detail': str(exc)}
 
 
-def storeLocalCatalogInCache(archive_path, plugin_dir, catalog_code, normalized_id, url, cache_prefix):
+def storeLocalCatalogInCache(archive_path, catalog_code, normalized_id, url, cache_prefix):
     """Kopira lokalni arhiv v _cached_qgz pod imenom, ki ga poišče installQgz."""
     import shutil
-    target = _catalog_cache_path(plugin_dir, cache_prefix, catalog_code, normalized_id, url)
-    os.makedirs(os.path.dirname(target), exist_ok=True)
+    cache_dir = _catalog_cache_dir()
+    target = _catalog_cache_path(cache_dir, cache_prefix, catalog_code, normalized_id, url)
     if os.path.abspath(archive_path) == os.path.abspath(target):
         return target
-    tmp_path = target + '.tmp'
-    shutil.copyfile(archive_path, tmp_path)
-    os.replace(tmp_path, target)
+    os.makedirs(cache_dir, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cache_dir, prefix='.catalog-') as tmp_dir:
+        tmp_path = os.path.join(tmp_dir, 'archive.tar.xz')
+        shutil.copyfile(archive_path, tmp_path)
+        os.replace(tmp_path, target)
     return target
 
 
@@ -996,19 +991,11 @@ class QNarcisSortFilterProxyModel(QSortFilterProxyModel):
         self.view = view
 
     def _row_search_texts(self, model, source_row, source_parent):
-        name_index = model.index(source_row, self.filterKeyColumn(), source_parent)
-        texts = [model.data(name_index) or '']
-        if self.searchAllFields:
-            for col in range(model.columnCount(source_parent)):
-                if col == self.filterKeyColumn():
-                    continue
-                idx = model.index(source_row, col, source_parent)
-                texts.append(model.data(idx) or '')
-                # npr. URL metapodatkov v stolpcu »Metapodatki«
-                texts.append(str(model.data(idx, _QT_USER_ROLE + 1) or ''))
-            # skrita polja (GeoServer typename ...)
-            texts.append(str(model.data(name_index, _QT_USER_ROLE + 2) or ''))
-        return texts
+        columns = range(model.columnCount(source_parent)) if self.searchAllFields else (self.filterKeyColumn(),)
+        return [
+            model.data(model.index(source_row, column, source_parent), _QT_DISPLAY_ROLE) or ''
+            for column in columns
+        ]
 
     def filterAcceptsRow (self, source_row, source_parent):
         if not self.filterString:
@@ -1934,11 +1921,7 @@ class QNarcis:
                 parent=self.iface.mainWindow())
         
         if self.profile.enabled('map_template'):
-            self.add_action(
-                QgsApplication.iconPath('mActionNewLayout.svg'),
-                text=self.tr(u'NarcIS karta'),
-                callback=self.runMapTemplate,
-                parent=self.iface.mainWindow())
+            self.addMapTemplateMenu()
 
         if self.profile.enabled('help'):
             self.add_action(
@@ -2361,6 +2344,28 @@ class QNarcis:
         model.setData(modelIndex, font, _QT_FONT_ROLE)
 
     # ---- NarcIS karta (predloga za tisk) ----------------------------------
+    def addMapTemplateMenu(self):
+        icon_path = QgsApplication.iconPath('mActionNewLayout.svg')
+        button = QToolButton(self.toolbar)
+        popup_mode = getattr(QToolButton, 'MenuButtonPopup', None)
+        if popup_mode is None:
+            popup_mode = QToolButton.ToolButtonPopupMode.MenuButtonPopup
+        button.setPopupMode(popup_mode)
+        menu = QMenu(button)
+        button.setMenu(menu)
+
+        landscape = self.add_action(
+            icon_path, text=self.tr('NarcIS karta – ležeče'),
+            callback=lambda: self.runMapTemplate(), parent=button, add_to_toolbar=False)
+        portrait = self.add_action(
+            icon_path, text=self.tr('NarcIS karta – pokončno'),
+            callback=lambda: self.runMapTemplate(portrait=True),
+            parent=button, add_to_toolbar=False)
+        menu.addAction(landscape)
+        menu.addAction(portrait)
+        button.setDefaultAction(landscape)
+        self.toolbar.addWidget(button)
+
     def _catalog_definition_for_project_layer(self, layer):
         """Poišče zapis iz kataloga za sloj v projektu (ali None)."""
         root = QgsProject.instance().layerTreeRoot()
@@ -2389,7 +2394,7 @@ class QNarcis:
             return self.locked_layers[layer_name][0]
         return None
 
-    def runMapTemplate(self):
+    def runMapTemplate(self, *, portrait=False):
         if not (self.hasDataModel() or self.run(True)):
             self.iface.messageBar().pushMessage(
                 "QNarcIS", self.tr("Katalog slojev še ni naložen."), level=_QGIS_WARNING)
@@ -2403,6 +2408,7 @@ class QNarcis:
             return
 
         sources = {}
+        legend_layers = []
         for layer in layers:
             display_name = self._normalize_identity_layer_name(layer.name())
             definition = self._catalog_definition_for_project_layer(layer)
@@ -2413,6 +2419,9 @@ class QNarcis:
             elif not owner:
                 owner = self.tr('skrbnik ni naveden')
             sources.setdefault(owner, []).append(display_name)
+            ancestors = (definition or {}).get('ancestors', ())
+            if not any(group.get('name') == 'Kartne podlage' for group in ancestors):
+                legend_layers.append(layer)
 
         try:
             footer_text = self._branding('map_footer')
@@ -2423,7 +2432,8 @@ class QNarcis:
             create_narcis_layout(self.iface, self.plugin_dir, layers, sources,
                                  tr=self.tr,
                                  logo_path=self._profile_logo_path(), footer_text=footer_text,
-                                 map_settings=map_settings)
+                                 map_settings=map_settings, portrait=portrait,
+                                 legend_layers=legend_layers)
         except Exception as e:
             QgsMessageLog.logMessage(traceback.format_exc(), "QNarcIS", _QGIS_CRITICAL)
             self.iface.messageBar().pushMessage(
@@ -2513,11 +2523,6 @@ class QNarcis:
                     nodeNameItem.setData(lid, _QT_USER_ROLE +1)
 
                     providerKey = child.get('providerKey')
-                    # skrito polje za iskanje »Vsa polja« (tehnično ime sloja)
-                    try:
-                        nodeNameItem.setData(extract_typename(child.get('source') or '', providerKey or '') or '', _QT_USER_ROLE + 2)
-                    except Exception as exc:
-                        QgsMessageLog.logMessage(f"Typename for search not available: {exc}", "QNarcIS", _QGIS_INFO)
                     layerItemData = {
                         'source': child.get('source'),
                         'providerKey': providerKey,
@@ -2692,6 +2697,7 @@ class QNarcis:
         return url
 
     def checkForQgzVersion(self, catalog_code = None, callback = None, sub_folder = ''):
+        _copy_old_catalog_cache(self.plugin_dir)
         if not self.profile.enabled('catalog'):
             return None
         qgz_check_url = self._catalog_index_url()
@@ -3416,8 +3422,8 @@ class QNarcis:
         self.search_scope_combo.addItem(self.tr("Ime sloja"), False)
         self.search_scope_combo.addItem(self.tr("Vsa polja"), True)
         self.search_scope_combo.setToolTip(self.tr(
-            "Vsa polja: iskanje po imenu, skrbniku, stanju, metapodatkih, merilu, "
-            "viru in tipu servisa ter tehničnem imenu sloja. Ujemajoča polja so označena."))
+            "Vsa polja: iskanje po prikazanem besedilu v vseh stolpcih kataloga. "
+            "Ujemajoče celice so označene."))
         self.search_scope_combo.currentIndexChanged.connect(
             lambda _i: self.tree.proxy_model.setSearchAllFields(self.search_scope_combo.currentData()))
 
@@ -4682,7 +4688,7 @@ class QNarcis:
         pid, path, code = local['pid'], local['path'], local['code']
         try:
             if local.get('id') and local.get('url'):
-                storeLocalCatalogInCache(path, self.plugin_dir, code, local['id'], local['url'], pid + '__')
+                storeLocalCatalogInCache(path, code, local['id'], local['url'], pid + '__')
                 QgsSettings().remove(cprof.profile_settings_key(pid, 'qgz_version'))
                 QgsMessageLog.logMessage(
                     f"Local catalog {path} stored as catalog {local['id']} for profile {pid}.", "QNarcIS", _QGIS_INFO)

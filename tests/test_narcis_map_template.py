@@ -16,14 +16,16 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from qgis.core import (
-    QgsApplication, QgsCoordinateReferenceSystem, QgsFeature, QgsFillSymbol,
-    QgsGeometry, QgsLayoutExporter, QgsLayerTreeModel, QgsMapLayerStyle,
-    QgsMapSettings, QgsMapThemeCollection, QgsProject, QgsRectangle, QgsVectorLayer,
+    QgsApplication, QgsCategorizedSymbolRenderer, QgsCoordinateReferenceSystem,
+    QgsFeature, QgsFillSymbol, QgsGeometry, QgsLayoutExporter, QgsLayerTreeModel,
+    QgsLegendRenderer, QgsLegendStyle, QgsMapLayerStyle, QgsMapSettings,
+    QgsMapThemeCollection, QgsProject, QgsRectangle, QgsRendererCategory, QgsVectorLayer,
 )
 from qgis.gui import QgsMapCanvas
 from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QSize
 from qgis.PyQt.QtGui import QColor
+from qgis.PyQt.QtWidgets import QToolBar
 
 from narcis_map_template import create_narcis_layout
 
@@ -134,6 +136,92 @@ class LayoutTests(unittest.TestCase):
                         self.assertLessEqual(rect.bottom(), 210)
                     self.project.layoutManager().removeLayout(layout)
 
+    def test_portrait_footprint_and_item_positions(self):
+        for width, height in ((1600, 900), (1000, 1000), (800, 1200), (2400, 200)):
+            with self.subTest(size=(width, height)):
+                self.set_view(width, height, 30)
+                layout = self.create_layout(portrait=True)
+                page = layout.pageCollection().page(0).pageSize()
+                self.assertEqual((page.width(), page.height()), (210, 297))
+                map_item = layout.itemById('narcis_karta')
+                self.assert_same_footprint(map_item, self.canvas.mapSettings())
+                legend = layout.itemById('narcis_legenda')
+                self.assertGreater(legend.sceneBoundingRect().top(),
+                                   map_item.sceneBoundingRect().bottom())
+                self.assertEqual(legend.columnCount(), 3)
+                self.assertTrue(legend.splitLayer())
+                scale = layout.itemById('narcis_merilo').sceneBoundingRect()
+                north = layout.itemById('narcis_sever').sceneBoundingRect()
+                sources = layout.itemById('narcis_viri').sceneBoundingRect()
+                self.assertGreater(north.left(), scale.right())
+                self.assertGreater(sources.left(), north.right())
+                for item_id in ('narcis_naslov', 'narcis_logo', 'narcis_karta',
+                                'narcis_legenda', 'narcis_merilo', 'narcis_sever',
+                                'narcis_viri', 'narcis_opomba'):
+                    rect = layout.itemById(item_id).sceneBoundingRect()
+                    self.assertGreaterEqual(rect.left(), 0)
+                    self.assertGreaterEqual(rect.top(), 0)
+                    self.assertLessEqual(rect.right(), page.width())
+                    self.assertLessEqual(rect.bottom(), page.height())
+                self.project.layoutManager().removeLayout(layout)
+
+    def test_legend_indents_and_splits_only_layer_categories(self):
+        categorized = self.add_polygon('Zavarovana območja - poligoni', '#000000')
+        single = self.add_polygon('Nadomestni habitati', '#ec9fc1')
+        labels = ('narodni park', 'regijski park', 'krajinski park', 'naravni spomenik',
+                  'naravni rezervat', 'strogi naravni rezervat',
+                  'spomenik oblikovane narave')
+        colors = ('#125903', '#846201', '#192603', '#fa4201',
+                  '#e82a33', '#aa15eb', '#ab6dcc')
+        categorized.setRenderer(QgsCategorizedSymbolRenderer("'narodni park'", [
+            QgsRendererCategory(label, QgsFillSymbol.createSimple({
+                'color': color, 'outline_style': 'no',
+            }), label)
+            for label, color in zip(labels, colors)
+        ]))
+        self.canvas.setLayers([categorized, single])
+        for portrait in (False, True):
+            with self.subTest(portrait=portrait):
+                layout = self.create_layout(portrait=portrait)
+                legend = layout.itemById('narcis_legenda')
+                model = legend.model()
+                group, independent = model.rootGroup().children()
+                self.assertEqual(group.name(), categorized.name())
+                self.assertEqual(independent.layer(), single)
+                grouped_layer, = group.children()
+                self.assertEqual(grouped_layer.layer(), categorized)
+                style_enum = QgsLegendStyle.Style
+                self.assertEqual(QgsLegendRenderer.nodeLegendStyle(grouped_layer, model),
+                                 style_enum.Hidden)
+                for component, size in ((style_enum.Subgroup, 10), (style_enum.SymbolLabel, 8)):
+                    style = legend.style(component)
+                    actual = (style.textFormat().size() if hasattr(style, 'textFormat')
+                              else style.font().pointSize())
+                    self.assertEqual(actual, size)
+
+                image = QgsLayoutExporter(layout).renderRegionToImage(
+                    legend.sceneBoundingRect(), dpi=120)
+                wanted = {QColor(color).rgb() for color in (*colors, '#ec9fc1')}
+                positions = {}
+                for y in range(image.height()):
+                    for x in range(image.width()):
+                        pixel = image.pixel(x, y)
+                        if pixel in wanted:
+                            positions[pixel] = min(x, positions.get(pixel, x))
+                self.assertEqual(positions.keys(), wanted)
+                category_positions = {positions[QColor(color).rgb()] for color in colors}
+                if portrait:
+                    self.assertGreater(len(category_positions), 1)
+                else:
+                    self.assertEqual(len(category_positions), 1)
+                    self.assertGreater(min(category_positions), positions[QColor('#ec9fc1').rgb()])
+                available = legend.sizeWithUnits()
+                legend.setResizeToContents(True)
+                legend.adjustBoxSize()
+                needed = legend.sizeWithUnits()
+                self.assertLessEqual(needed.width(), available.width())
+                self.assertLessEqual(needed.height(), available.height())
+
     def test_canvas_layers_order_styles_and_rendering(self):
         decoy = self.add_polygon('Checked but absent from canvas', '#cc2222')
         self.canvas.setLayers([self.layer])
@@ -170,7 +258,7 @@ class LayoutTests(unittest.TestCase):
 
     def test_project_round_trip(self):
         self.set_view(1600, 900, 30)
-        layout = self.create_layout(footer_text='Custom footer')
+        layout = self.create_layout(footer_text='Custom footer', portrait=True)
         settings = QgsMapSettings(self.canvas.mapSettings())
         with tempfile.TemporaryDirectory(dir=self.profile.name) as folder:
             path = os.path.join(folder, 'layout.qgs')
@@ -188,6 +276,11 @@ class LayoutTests(unittest.TestCase):
                 ET.canonicalize(layout.itemById('narcis_karta').layerStyleOverrides()[self.layer.id()],
                                 strip_text=True))
             self.assertTrue(saved.itemById('narcis_opomba').text().startswith('Custom footer'))
+            for item_id in ('narcis_logo', 'narcis_opomba'):
+                branding = saved.itemById(item_id)
+                self.assertTrue(branding.isLocked())
+                self.assertGreater(branding.zValue(), saved.itemById('narcis_naslov').zValue())
+                self.assertGreater(branding.zValue(), item.zValue())
             restored.clear()
 
     def test_map_theme_and_ordinary_style_snapshot(self):
@@ -237,7 +330,7 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(len(self.project.layoutManager().layouts()), count)
         self.assertEqual(len(self.opened), count)
 
-    def test_plugin_entry_point_uses_canvas_for_sources(self):
+    def test_plugin_menu_uses_canvas_and_omits_catalog_basemaps_from_legend(self):
         # Load the actual plugin as a package without constructing its UI or
         # starting catalog/network tasks. Exercise the real action handler.
         spec = importlib.util.spec_from_file_location(
@@ -249,7 +342,8 @@ class LayoutTests(unittest.TestCase):
         from _qnarcis_layout_tests.q_narcis import QNarcis
 
         self.add_polygon('Not on canvas', '#cc2222')
-        self.canvas.setLayers([self.layer])
+        basemap = self.add_polygon('Pregledna topografska karta', '#cc2222')
+        self.canvas.setLayers([self.layer, basemap])
         self.layer.setScaleBasedVisibility(True)
         self.layer.setMinimumScale(1000000)
         self.layer.setMaximumScale(1)
@@ -260,16 +354,35 @@ class LayoutTests(unittest.TestCase):
         plugin.hasDataModel = lambda: True
         plugin.tr = lambda text: text
         plugin._normalize_identity_layer_name = lambda name: name
-        plugin._catalog_definition_for_project_layer = lambda layer: None
+        plugin._catalog_definition_for_project_layer = lambda layer: (
+            {'ancestors': [{'name': 'Pregledne karte'}, {'name': 'Kartne podlage'}],
+             'additionalData': {'owner': 'GURS'}} if layer == basemap else None)
         plugin._branding = lambda key: None
         plugin._profile_logo_path = lambda: None
-        plugin.runMapTemplate()
+        plugin.toolbar = QToolBar(self.canvas)
+        plugin.actions = []
+        plugin.menu = '&QNarcis'
+        self.addPluginToMenu = lambda menu, action: None
+        plugin.addMapTemplateMenu()
+        button = plugin.toolbar.widgetForAction(plugin.toolbar.actions()[0])
+        self.assertEqual(button.defaultAction(), plugin.actions[0])
+        self.assertEqual(button.menu().actions(), plugin.actions)
+        button.click()
+        plugin.actions[1].trigger()
 
         layout = self.project.layoutManager().layoutByName('NarcIS karta')
         self.assertIsNotNone(layout)
-        self.assertEqual(layout.itemById('narcis_karta').layers(), [self.layer])
+        self.assertEqual(layout.pageCollection().page(0).pageSize().width(), 297)
+        portrait = self.project.layoutManager().layoutByName('NarcIS karta 2')
+        self.assertEqual(portrait.pageCollection().page(0).pageSize().width(), 210)
+        self.assertEqual(layout.itemById('narcis_karta').layers(), [self.layer, basemap])
+        for generated in (layout, portrait):
+            legend = generated.itemById('narcis_legenda')
+            self.assertEqual([node.layer() for node in legend.model().rootGroup().findLayers()],
+                             [self.layer])
         sources = layout.itemById('narcis_viri').text()
         self.assertIn('Canvas layer', sources)
+        self.assertIn('GURS (Pregledna topografska karta)', sources)
         self.assertNotIn('Not on canvas', sources)
         self.assertTrue(self.layer.hasScaleBasedVisibility())
         self.assertEqual(self.layer.minimumScale(), 1000000)

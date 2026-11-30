@@ -17,6 +17,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 ROOT = Path(__file__).resolve().parents[1]
@@ -137,6 +138,11 @@ class SettingsCatalogPreviewTests(unittest.TestCase):
         cls.app.exitQgis()
         cls.tmp.cleanup()
 
+    def setUp(self):
+        self.cache_dir = Path(QgsApplication.qgisSettingsDirPath()) / 'qnarcis' / '_cached_qgz'
+        self.assertIn(Path(self.tmp.name).resolve(), self.cache_dir.resolve().parents)
+        self.addCleanup(shutil.rmtree, self.cache_dir, ignore_errors=True)
+
     def make_plugin(self):
         plugin_dir = tempfile.mkdtemp(dir=self.tmp.name)
         write_catalog(plugin_dir, 'SI podlaga')  # nameščeni katalog aktivnega profila
@@ -174,7 +180,7 @@ class SettingsCatalogPreviewTests(unittest.TestCase):
         for key, value in snapshot.items():
             s.setValue(key, value)
 
-    def run_preview(self, index_url, switch_back_early=False, prepare=None, local_file=None, accept=False):
+    def run_preview(self, index_url, switch_back_early=False, local_file=None, accept=False):
         """
         Odpre Nastavitve, izbere MK z danim indeksom, počaka na rezultat in prekliče.
         local_file: nato še »Naloži katalog iz datoteke…« s to datoteko;
@@ -184,9 +190,6 @@ class SettingsCatalogPreviewTests(unittest.TestCase):
         settings_before = {k: QgsSettings().value(k) for k in QgsSettings().allKeys()}
         observed['settings_snapshot'] = settings_before
         plugin = self.make_plugin()
-        if prepare:
-            prepare(plugin.plugin_dir)
-
         def fake_exec(dlg):
             if isinstance(dlg, self.m.QMessageBox):
                 return 0
@@ -323,18 +326,37 @@ class SettingsCatalogPreviewTests(unittest.TestCase):
         self.assertIn('ni bilo mogoče prenesti', observed['status'])
 
     def test_manually_copied_archive_with_legacy_name(self):
-        """Uporabnik arhiv ročno skopira v _cached_qgz pod imenom iz starejših izdaj."""
-        def copy_archive(plugin_dir):
-            os.makedirs(os.path.join(plugin_dir, '_cached_qgz'))
-            shutil.copy(os.path.join(self.www, 'MK_5.tar.xz'),
-                        os.path.join(plugin_dir, '_cached_qgz', 'MK_5.tar.xz'))
+        """Staro ročno ime deluje v predpomnilniku profila QGIS."""
+        self.cache_dir.mkdir(parents=True)
+        shutil.copy(os.path.join(self.www, 'MK_5.tar.xz'), self.cache_dir)
         _QuietHandler.requests_seen.clear()
-        observed = self.run_preview(self.base_url + '/index_maint.json?legacy', prepare=copy_archive)
+        observed = self.run_preview(self.base_url + '/index_maint.json?legacy')
         self.assertEqual(observed['tree_titles'], ['MK podlaga'])
         self.assertNotIn(('HEAD', '/maint.tar.xz'), _QuietHandler.requests_seen)
         self.assertNotIn(('GET', '/maint.tar.xz'), _QuietHandler.requests_seen)
-        self.assertTrue(os.path.exists(
-            os.path.join(observed['plugin_dir'], '_cached_qgz', 'MK_5.tar.xz')))
+        self.assertTrue((self.cache_dir / 'MK_5.tar.xz').is_file())
+
+    def test_startup_copies_old_cache_without_overwriting(self):
+        plugin = self.make_plugin()
+        old_cache = Path(plugin.plugin_dir) / '_cached_qgz'
+        old_cache.mkdir()
+        archive = Path(self.www) / 'MK_5.tar.xz'
+        shutil.copyfile(archive, old_cache / 'MK_5.tar.xz')
+        named_archive = 'arso-narcis-mk__MK_5_012345abcd.tar.xz'
+        shutil.copyfile(archive, old_cache / named_archive)
+        (old_cache / 'SI_9.tar.xz').write_bytes(b'old archive')
+        (old_cache / 'qnarcis_settings_preview.tar.xz').write_bytes(b'unfinished download')
+        self.cache_dir.mkdir(parents=True)
+        (self.cache_dir / 'SI_9.tar.xz').write_bytes(b'new archive')
+
+        plugin._catalog_index_url = lambda: None
+        plugin.checkForQgzVersion()
+
+        self.assertEqual((self.cache_dir / 'MK_5.tar.xz').read_bytes(), archive.read_bytes())
+        self.assertEqual((self.cache_dir / named_archive).read_bytes(), archive.read_bytes())
+        self.assertEqual((self.cache_dir / 'SI_9.tar.xz').read_bytes(), b'new archive')
+        self.assertFalse((self.cache_dir / 'qnarcis_settings_preview.tar.xz').exists())
+        self.assertTrue((old_cache / 'MK_5.tar.xz').is_file())
 
     # --- Naloži katalog iz datoteke… -------------------------------------
 
@@ -362,7 +384,7 @@ class SettingsCatalogPreviewTests(unittest.TestCase):
             s = QgsSettings()
             self.assertEqual(s.value('q_narcis/active_profile'), 'arso-narcis-mk')
             self.assertIsNone(s.value(self.cprof.profile_settings_key('arso-narcis-mk', 'qgz_version')))
-            cached = os.listdir(os.path.join(plugin_dir, '_cached_qgz'))
+            cached = os.listdir(self.cache_dir)
             self.assertEqual([n for n in cached if n.startswith('arso-narcis-mk__MK_5_')], [n for n in cached
                              if n.endswith('.tar.xz') and n.startswith('arso-narcis-mk__')])
             self.assertTrue(any(n.startswith('arso-narcis-mk__MK_5_') for n in cached))
@@ -396,6 +418,7 @@ class SettingsCatalogPreviewTests(unittest.TestCase):
             self.assertIsNone(QgsSettings().value(
                 self.cprof.profile_settings_key('arso-narcis-mk', 'qgz_version')))
             self.assertEqual(QgsSettings().value('q_narcis/active_profile'), 'arso-narcis-mk')
+            self.assertFalse(self.cache_dir.exists())
         finally:
             self.restore_settings(observed['settings_snapshot'])
 
@@ -415,9 +438,8 @@ class SettingsCatalogPreviewTests(unittest.TestCase):
         observed = self.run_preview(self.base_url + '/index_maint.json?cancel', local_file=self.local_archive())
         self.assertEqual(observed['local_tree_titles'], ['MK podlaga'])
         self.assertTrue(observed['settings_unchanged'])
-        cache = os.path.join(observed['plugin_dir'], '_cached_qgz')
-        self.assertFalse(os.path.exists(cache) and any(
-            n.startswith('arso-narcis-mk__') for n in os.listdir(cache)))
+        self.assertFalse(self.cache_dir.exists() and any(
+            n.startswith('arso-narcis-mk__') for n in os.listdir(self.cache_dir)))
 
     # --- obstoječa namestitev s strežnika (regresija) --------------------
 
@@ -435,11 +457,13 @@ class SettingsCatalogPreviewTests(unittest.TestCase):
             with open(os.path.join(plugin_dir, 'vsi_sloji.xml'), encoding='utf-8') as f:
                 self.assertIn('MK podlaga', f.read())
             self.assertEqual(QgsSettings().value(prefix + 'qgz_version'), '5')
-            cached = os.listdir(os.path.join(plugin_dir, '_cached_qgz'))
+            cached = os.listdir(self.cache_dir)
             self.assertEqual(len(cached), 1)
             self.assertTrue(cached[0].startswith('arso-narcis-mk__MK_5_'))
+            self.assertFalse(Path(plugin_dir, '_cached_qgz').exists())
 
-            write_catalog(plugin_dir, 'SI podlaga')  # npr. po menjavi profila
+            shutil.rmtree(plugin_dir)  # QGIS ob nadgradnji zamenja mapo vtičnika
+            os.mkdir(plugin_dir)
             _QuietHandler.requests_seen.clear()
             result = self.m.installQgz(5, url, plugin_dir, 'MK', None, '', prefix, 'arso-narcis-mk__')
             self.assertNotIn('error', result)
@@ -448,6 +472,24 @@ class SettingsCatalogPreviewTests(unittest.TestCase):
                 self.assertIn('MK podlaga', f.read())
         finally:
             self.restore_settings(snapshot)
+
+    def test_qgis_profiles_keep_local_archives_separate(self):
+        prefix = 'arso-narcis-mk__'
+        url = self.base_url + '/maint.tar.xz'
+        target = self.m.storeLocalCatalogInCache(self.local_archive(), 'MK', '5', url, prefix)
+        self.assertEqual(Path(target).parent, self.cache_dir)
+
+        other_profile = tempfile.mkdtemp(dir=self.tmp.name)
+        other_plugin = Path(other_profile) / 'python' / 'plugins' / 'qnarcis'
+        write_catalog(other_plugin, 'SI podlaga')
+        _QuietHandler.requests_seen.clear()
+        with patch.object(QgsApplication, 'qgisSettingsDirPath', return_value=other_profile):
+            result = self.m.installQgz(5, url, other_plugin, 'MK', settings_prefix=None,
+                                       cache_prefix=prefix)
+        self.assertEqual(result['error'], self.m.CATALOG_ERR_HTML)
+        self.assertIn(('GET', '/maint.tar.xz'), _QuietHandler.requests_seen)
+        self.assertEqual(list((Path(other_profile) / 'qnarcis' / '_cached_qgz').iterdir()), [])
+        self.assertTrue(Path(target).is_file())
 
     def test_server_maintenance_page_keeps_installed_catalog(self):
         plugin_dir = tempfile.mkdtemp(dir=self.tmp.name)
@@ -460,8 +502,7 @@ class SettingsCatalogPreviewTests(unittest.TestCase):
             self.assertEqual(result['error'], self.m.CATALOG_ERR_HTML)
             with open(os.path.join(plugin_dir, 'vsi_sloji.xml'), encoding='utf-8') as f:
                 self.assertIn('SI podlaga', f.read())
-            self.assertEqual([n for n in os.listdir(os.path.join(plugin_dir, '_cached_qgz'))
-                              if n.endswith('.tar.xz')], [])
+            self.assertEqual(os.listdir(self.cache_dir), [])
         finally:
             self.restore_settings(snapshot)
 
